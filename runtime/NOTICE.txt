@@ -1,0 +1,2 @@
+Pyodide 314.0.8 (MPL-2.0): https://github.com/pyodide/pyodide/tree/314.0.8
+CPython (PSF license): https://docs.python.org/3/license.html
