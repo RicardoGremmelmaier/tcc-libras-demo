@@ -536,9 +536,6 @@ class TranslationSession:
             raise ValueError("source precisa ser 'simulator' ou 'external'.")
         if not math.isfinite(delay_seconds) or delay_seconds < 0:
             raise ValueError("delay_seconds precisa ser finito e não negativo.")
-        if not background and source != "simulator":
-            raise ValueError("Sessões externas precisam do serviço HTTP.")
-
         self.id = uuid4().hex
         self.source = source
         self.timeout_seconds = timeout_seconds
@@ -594,6 +591,14 @@ class TranslationSession:
         self._phase = "complete"
         self._condition.notify_all()
 
+    def _refresh_locked(self) -> None:
+        if self.source == "simulator":
+            self._refresh_simulator_locked()
+        elif self._phase == "waiting" and self._paused_at_wall is None:
+            closed = self._assembler.advance(self._active_now_locked())
+            if closed:
+                self._finalize_locked(closed[0])
+
     def _push_locked(self, event: GlossEvent, event_time: float | None = None) -> None:
         if self._phase == "complete" or self._cancelled:
             raise SessionStateError("A sessão já foi encerrada.")
@@ -619,7 +624,7 @@ class TranslationSession:
 
     def pause(self) -> dict[str, Any]:
         with self._condition:
-            self._refresh_simulator_locked()
+            self._refresh_locked()
             if self._phase not in {"streaming", "waiting"}:
                 raise SessionStateError("Somente uma sessão ativa pode ser pausada.")
             if self._paused_at_wall is None:
@@ -638,7 +643,7 @@ class TranslationSession:
 
     def finish(self) -> dict[str, Any]:
         with self._condition:
-            self._refresh_simulator_locked()
+            self._refresh_locked()
             if self._phase == "complete":
                 return self._snapshot_locked()
             closed = self._assembler.finish(self._active_now_locked())
@@ -678,36 +683,16 @@ class TranslationSession:
 
     def snapshot(self) -> dict[str, Any]:
         with self._condition:
-            self._refresh_simulator_locked()
+            self._refresh_locked()
             return self._snapshot_locked()
 
-    def _monitor_inactivity(self) -> None:
-        while True:
-            with self._condition:
-                if self._cancelled or self._phase == "complete":
-                    return
-                if self._paused_at_wall is not None or self._last_event_active is None:
-                    self._condition.wait(timeout=0.1)
-                    continue
-
-                now = self._active_now_locked()
-                closed = self._assembler.advance(now)
-                if closed:
-                    self._finalize_locked(closed[0])
-                    return
-                self._phase = "waiting"
-                self._condition.wait(timeout=min(self._remaining_locked(), 0.1))
-
     def _run(self) -> None:
-        if self.source == "external":
-            self._monitor_inactivity()
-            return
         with self._condition:
             while not self._cancelled and self._phase != "complete":
-                self._refresh_simulator_locked()
+                self._refresh_locked()
                 if self._phase == "complete":
                     return
-                if self._paused_at_wall is not None:
+                if self._paused_at_wall is not None or self._phase == "idle":
                     self._condition.wait()
                 elif self._phase == "waiting":
                     self._condition.wait(timeout=self._remaining_locked())
@@ -819,12 +804,22 @@ def create_session(manager, payload: dict) -> dict:
         delay_seconds=_positive_number(payload, "delay_seconds", 0.72),
         timeout_seconds=_positive_number(payload, "timeout_seconds", 2.0),
     ).snapshot()
-`,i=`"""Adaptador sem HTTP para executar o simulador e tradutor em um Web Worker."""
+
+
+def push_session_event(session, payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        raise ValueError("O corpo precisa ser um objeto JSON.")
+    event_id = payload.get("event_id")
+    gloss = payload.get("gloss")
+    if not isinstance(event_id, str) or not isinstance(gloss, str):
+        raise ValueError("'event_id' e 'gloss' precisam ser strings.")
+    return session.push(event_id, gloss)
+`,i=`"""Adaptador sem HTTP para executar as sessões e o tradutor em um Web Worker."""
 
 import json
 from urllib.parse import urlsplit
 
-from api.payloads import catalog_payload, create_session, vocabulary_payload
+from api.payloads import catalog_payload, create_session, push_session_event, vocabulary_payload
 from api.sessions import SessionManager, SessionStateError
 from prototipo.catalogo import catalog_csv
 
@@ -864,6 +859,8 @@ class BrowserApi:
                     self.sessions.delete(session_id)
                     return {"status": "deleted", "session_id": session_id}
             if len(parts) == 3 and method == "POST":
+                if parts[2] == "events" and session.source == "external":
+                    return push_session_event(session, json.loads(body))
                 actions = {"pause": session.pause, "resume": session.resume, "finish": session.finish}
                 if parts[2] in actions:
                     return actions[parts[2]]()
